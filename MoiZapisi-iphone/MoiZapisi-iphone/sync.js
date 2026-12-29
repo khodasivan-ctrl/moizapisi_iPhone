@@ -40,16 +40,29 @@ async function sync(){
     for(const [i,id] of keys.result.entries()){
       const f=vals.result[i];
       if(remote.has('files/'+id))continue;
-      if(f.blob.size>25*1048576){skipped++;continue}
-      const meta=enc.encode(JSON.stringify({name:f.name,type:f.blob.type})+'\n');
-      await put('files/'+id,b64(await new Blob([meta,f.blob]).arrayBuffer()));
+      if(f.blob.size>200*1048576){skipped++;continue}
+      const PART=20*1048576,parts=f.blob.size>PART?Math.ceil(f.blob.size/PART):0;
+      // большие файлы передаём частями; описание кладём последним, после всех частей
+      for(let n=0;n<parts;n++){
+        const path='chunks/'+id+'/'+n;if(remote.has(path))continue;
+        say('Отправляю '+f.name+': часть '+(n+1)+' из '+parts);
+        await put(path,b64(await f.blob.slice(n*PART,(n+1)*PART).arrayBuffer()));
+      }
+      const meta=enc.encode(JSON.stringify({name:f.name,type:f.blob.type,parts})+'\n');
+      await put('files/'+id,b64(await new Blob(parts?[meta]:[meta,f.blob]).arrayBuffer()));
     }
     const have=new Set(keys.result);
     for(const [path,sha] of remote){
       const id=path.slice(6);
       if(!path.startsWith('files/')||have.has(id))continue;
       const bytes=un((await api('/git/blobs/'+sha)).content.replace(/\n/g,'')),cut=bytes.indexOf(10),m=JSON.parse(dec.decode(bytes.subarray(0,cut)));
-      await tx('files','readwrite',s=>{s.put({name:m.name,blob:new Blob([bytes.subarray(cut+1)],{type:m.type})},id)});
+      const pieces=m.parts?[]:[bytes.subarray(cut+1)];
+      for(let n=0;n<(m.parts||0);n++){
+        say('Получаю '+m.name+': часть '+(n+1)+' из '+m.parts);
+        const part=remote.get('chunks/'+id+'/'+n);if(!part)throw new Error('файл '+m.name+' загружен не полностью');
+        pieces.push(un((await api('/git/blobs/'+part)).content.replace(/\n/g,'')));
+      }
+      await tx('files','readwrite',s=>{s.put({name:m.name,blob:new Blob(pieces,{type:m.type})},id)});
     }
 
     // заметки: сравниваем с тем, что было при прошлой синхронизации
@@ -93,7 +106,7 @@ async function sync(){
     ls.set(baseKey,JSON.stringify(base));
     if(touched.includes(cur)){delete area.dataset.src;area.blur()}
     render();
-    say('Синхронизировано в '+new Date().toLocaleTimeString('ru-RU')+(skipped?'. Файлов больше 25 МБ пропущено: '+skipped:''));
+    say('Синхронизировано в '+new Date().toLocaleTimeString('ru-RU')+(skipped?'. Файлов больше 200 МБ пропущено: '+skipped:''));
   }catch(e){say('Не удалось: '+e.message);status('Синхронизация не удалась, подробности в настройках')}
   busy=false;
 }
